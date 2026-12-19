@@ -1,0 +1,92 @@
+name: Latest APK download
+'on':
+  release:
+    types: [published, released, edited]
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: latest-apk-download
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'gregkicksarse/PairLedger-Downloads' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      name: ${{ steps.check.outputs.name }}
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - name: Check the latest public release against the PairLedger signing certificate
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+          tag=$(jq -er '.tag_name' release.json)
+          [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          name=$(jq -er '[.assets[].name | select(test("^PairLedger-v[0-9]+[.][0-9]+[.][0-9]+-build[0-9]+[.]apk$"))] | if length == 1 then .[0] else error("Expected one versioned APK") end' release.json)
+          [[ "$name" == "PairLedger-$tag-build"* ]]
+          build=${name##*-build}
+          build=${build%.apk}
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "$name"
+          digest=$(sha256sum "$name" | cut -d' ' -f1)
+          jq -e --arg n "$name" --arg d "sha256:$digest" '.assets[] | select(.name == $n) | .digest == $d' release.json
+          if jq -e --arg n "$name.sha256" '.assets | any(.name == $n)' release.json >/dev/null; then
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "$name.sha256"
+            [[ "$(cat "$name.sha256")" == "$digest  $name" ]]
+          fi
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/apksigner" verify --verbose --print-certs "$name" > signing.txt
+          grep -Fxq 'Number of signers: 1' signing.txt
+          grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' signing.txt
+          grep -Eq '^(Signer #1|V3[.]0 Signer:) certificate SHA-256 digest: 1955637cd55f25aac0054fd80f32d52195c7d98667cc78d740b8ee27840f6183$' signing.txt
+          "$tools/aapt2" dump badging "$name" > badging.txt
+          [[ "$(head -1 badging.txt)" == "package: name='app.pairledger' versionCode='$build' versionName='${tag#v}' "* ]]
+          printf 'tag=%s\nname=%s\ndigest=%s\n' "$tag" "$name" "$digest" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Add missing downloads without replacing existing assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          NAME: ${{ needs.verify.outputs.name }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > latest.json
+          [[ "$(jq -r '.tag_name' latest.json)" == "$TAG" ]] || exit 0
+          jq -e --arg n "$NAME" --arg d "sha256:$DIGEST" '.assets[] | select(.name == $n) | .digest == $d' latest.json
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$NAME"
+          mv "$NAME" PairLedger.apk
+          printf '%s  PairLedger.apk\n' "$DIGEST" > PairLedger.apk.sha256
+          sha256sum -c PairLedger.apk.sha256
+          missing=()
+          for file in PairLedger.apk PairLedger.apk.sha256; do
+            remote=$(jq -r --arg n "$file" '.assets[] | select(.name == $n) | .digest' latest.json)
+            if [[ -z "$remote" ]]; then
+              missing+=("$file")
+            elif [[ "$remote" != "sha256:$(sha256sum "$file" | cut -d' ' -f1)" ]]; then
+              echo "::error::Existing $file differs from the verified release"
+              exit 1
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "${missing[@]}"
+          fi
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'PairLedger.apk*' -D public
+          cmp PairLedger.apk public/PairLedger.apk
+          cmp PairLedger.apk.sha256 public/PairLedger.apk.sha256
